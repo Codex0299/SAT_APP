@@ -12,6 +12,11 @@ import httpx
 from starlette.middleware.sessions import SessionMiddleware
 
 
+app = FastAPI(
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None
+)
 
 # SAT-APP/frontend/my-main-app.py -> parents[0] = frontend, parents[1] = SAT-APP
 FRONTEND_DIR = Path(__file__).resolve().parent
@@ -32,7 +37,6 @@ BACKEND_API_URL = os.getenv(
 
 app = FastAPI(title="SAT Reconciliation Frontend")
 
-
 if STATIC_PATH.exists():
     app.mount("/static", StaticFiles(directory=str(STATIC_PATH)), name="static")
 if CSS_PATH.exists():
@@ -47,11 +51,6 @@ app.add_middleware(
 )
 
 templates = Jinja2Templates(directory=str(HTML_PATH))
-
-if CSS_PATH.exists():
-    app.mount("/css", StaticFiles(directory=str(CSS_PATH)), name="css")
-if JS_PATH.exists():
-    app.mount("/js", StaticFiles(directory=str(JS_PATH)), name="js")
 
 
 def hash_password(password: str) -> str:
@@ -148,7 +147,6 @@ async def login_submit(
     request.session["username"] = user[0]
     request.session["role"] = user[2]
 
-    # Touch/initialize user's isolated disk DuckDB inside database/duckdb_data/
     user_db = duckdb.connect(database=get_user_db_path(user[0]))
     try:
         user_db.execute("PRAGMA memory_limit='2GB';")
@@ -291,13 +289,19 @@ async def admin_delete_user(request: Request, target_username: str):
 
 @app.get("/progress/{task_id}")
 async def proxy_progress(task_id: str):
-    async with httpx.AsyncClient(timeout=60.0) as client:
-        resp = await client.get(f"{BACKEND_API_URL}/progress/{task_id}")
-    return Response(
-        content=resp.content,
-        status_code=resp.status_code,
-        media_type=resp.headers.get("content-type", "text/html"),
-    )
+    try:
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            resp = await client.get(f"{BACKEND_API_URL}/progress/{task_id}")
+        return Response(
+            content=resp.content,
+            status_code=resp.status_code,
+            media_type=resp.headers.get("content-type", "text/html"),
+        )
+    except httpx.RequestError as exc:
+        return HTMLResponse(
+            f'<div class="text-red-300 fs-8 p-2 rounded vc-mono">Backend API unreachable: {exc}</div>',
+            status_code=502,
+        )
 
 
 @app.post("/ingest/{dataset_key}")
@@ -310,36 +314,44 @@ async def proxy_ingest(dataset_key: str, request: Request):
 
     form_data = await request.form()
     payload: Dict[str, object] = {"username": user["username"]}
-    files = {}
+    files_list = []
 
     for key, value in form_data.multi_items():
         if hasattr(value, "filename") and getattr(value, "filename", None):
-            files[key] = (
-                value.filename,
-                await value.read(),
-                value.content_type or "application/octet-stream",
-            )
+            files_list.append((
+                key,
+                (
+                    value.filename,
+                    await value.read(),
+                    value.content_type or "application/octet-stream",
+                ),
+            ))
         else:
             payload[key] = value
 
-    async with httpx.AsyncClient(timeout=120.0) as client:
-        if files:
-            resp = await client.post(
-                f"{BACKEND_API_URL}/ingest/{dataset_key}",
-                data=payload,
-                files=files,
-            )
-        else:
-            resp = await client.post(
-                f"{BACKEND_API_URL}/ingest/{dataset_key}",
-                data=payload,
-            )
-
-    return Response(
-        content=resp.content,
-        status_code=resp.status_code,
-        media_type=resp.headers.get("content-type", "text/html"),
-    )
+    try:
+        async with httpx.AsyncClient(timeout=300.0) as client:
+            if files_list:
+                resp = await client.post(
+                    f"{BACKEND_API_URL}/ingest/{dataset_key}",
+                    data=payload,
+                    files=files_list,
+                )
+            else:
+                resp = await client.post(
+                    f"{BACKEND_API_URL}/ingest/{dataset_key}",
+                    data=payload,
+                )
+        return Response(
+            content=resp.content,
+            status_code=resp.status_code,
+            media_type=resp.headers.get("content-type", "text/html"),
+        )
+    except httpx.RequestError as exc:
+        return HTMLResponse(
+            f'<div class="text-red-300 fs-8 p-2 rounded vc-mono">Upload/proxy error to Backend API: {exc}</div>',
+            status_code=502,
+        )
 
 
 @app.post("/run-audit")
@@ -350,17 +362,22 @@ async def proxy_run_audit(request: Request):
             '<p class="text-red-400 fs-8">Session expired. Please log in.</p>'
         )
 
-    async with httpx.AsyncClient(timeout=120.0) as client:
-        resp = await client.post(
-            f"{BACKEND_API_URL}/run-audit",
-            data={"username": user["username"]},
+    try:
+        async with httpx.AsyncClient(timeout=300.0) as client:
+            resp = await client.post(
+                f"{BACKEND_API_URL}/run-audit",
+                data={"username": user["username"]},
+            )
+        return Response(
+            content=resp.content,
+            status_code=resp.status_code,
+            media_type=resp.headers.get("content-type", "text/html"),
         )
-
-    return Response(
-        content=resp.content,
-        status_code=resp.status_code,
-        media_type=resp.headers.get("content-type", "text/html"),
-    )
+    except httpx.RequestError as exc:
+        return HTMLResponse(
+            f'<div class="text-red-300 fs-8 p-3 rounded vc-mono">Audit proxy error to Backend API: {exc}</div>',
+            status_code=502,
+        )
 
 
 @app.get("/download-csv/{table_key}")
@@ -370,28 +387,35 @@ async def proxy_download_csv(request: Request, table_key: str):
         return RedirectResponse(url="/login", status_code=303)
 
     client = httpx.AsyncClient(timeout=120.0)
-    resp = await client.get(
-        f"{BACKEND_API_URL}/download-csv/{table_key}",
-        params={"username": user["username"]},
-    )
-    headers = {}
-    if "content-disposition" in resp.headers:
-        headers["Content-Disposition"] = resp.headers["content-disposition"]
+    try:
+        resp = await client.get(
+            f"{BACKEND_API_URL}/download-csv/{table_key}",
+            params={"username": user["username"]},
+        )
+        headers = {}
+        if "content-disposition" in resp.headers:
+            headers["Content-Disposition"] = resp.headers["content-disposition"]
 
-    async def iter_body():
-        try:
-            yield resp.content
-        finally:
-            await client.aclose()
+        async def iter_body():
+            try:
+                yield resp.content
+            finally:
+                await client.aclose()
 
-    return StreamingResponse(
-        iter_body(),
-        status_code=resp.status_code,
-        media_type=resp.headers.get("content-type", "text/csv"),
-        headers=headers,
-    )
+        return StreamingResponse(
+            iter_body(),
+            status_code=resp.status_code,
+            media_type=resp.headers.get("content-type", "text/csv"),
+            headers=headers,
+        )
+    except httpx.RequestError:
+        await client.aclose()
+        return HTMLResponse(
+            '<p class="text-red-400 fs-8">Failed to download CSV from backend.</p>',
+            status_code=502,
+        )
 
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("my-main-app:app", host="127.0.0.4", port=8000, reload=False)
+    uvicorn.run("my-main-app:app", host="127.0.0.4", port=6967, reload=False)

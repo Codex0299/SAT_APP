@@ -1,14 +1,23 @@
 import glob
 import os
 from pathlib import Path
+import shutil
 from typing import Any, Dict, Optional, Union
 import uuid
+import zipfile
 
 import duckdb
-from fastapi import BackgroundTasks, FastAPI, Form, Request
+from fastapi import BackgroundTasks, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse
 from starlette.middleware.sessions import SessionMiddleware
+
+app = FastAPI(
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None
+)
+
 
 # If this file is at SAT-APP/backend/api/main.py:
 # parents[0] = api, parents[1] = backend, parents[2] = SAT-APP
@@ -21,11 +30,14 @@ USER_DBS_DIR = Path(os.getenv("DUCKDB_DATA_DIR", DATABASE_DIR / "duckdb_data"))
 PARQUET_DIR = Path(os.getenv("PARQUET_DIR", DATABASE_DIR / "parquet"))
 CSV_DIR = Path(os.getenv("CSV_DIR", DATABASE_DIR / "csv"))
 XLS_DIR = Path(os.getenv("XLS_DIR", DATABASE_DIR / "xls"))
+UPLOAD_TMP_DIR = Path(
+    os.getenv("UPLOAD_TMP_DIR", DATABASE_DIR / "uploads_tmp"))
 
 USER_DBS_DIR.mkdir(parents=True, exist_ok=True)
 PARQUET_DIR.mkdir(parents=True, exist_ok=True)
 CSV_DIR.mkdir(parents=True, exist_ok=True)
 XLS_DIR.mkdir(parents=True, exist_ok=True)
+UPLOAD_TMP_DIR.mkdir(parents=True, exist_ok=True)
 
 app = FastAPI(title="SAT Reconciliation API")
 
@@ -35,7 +47,6 @@ app.add_middleware(
                          "change-this-secret-key-in-prod"),
 )
 
-# Allow frontend on port 8000 (or configured origin) to call backend API on port 8001
 frontend_origin = os.getenv("FRONTEND_ORIGIN", "http://127.0.0.4:8000")
 app.add_middleware(
     CORSMiddleware,
@@ -88,7 +99,7 @@ def get_user_db_path(username: str) -> str:
 def get_user_db_connection(username: str):
     db_path = get_user_db_path(username)
     conn = duckdb.connect(database=db_path)
-    conn.execute("PRAGMA memory_limit='2GB';")
+    conn.execute("PRAGMA memory_limit='8GB';")
     return conn
 
 
@@ -146,6 +157,27 @@ def drop_all_indexes(db):
 # ⚙️ BACKGROUND WORKERS (PER-USER DISK DB)
 # ==========================================
 
+def _extract_nested_zips(root_dir: Path, max_depth: int = 3) -> None:
+    """Extracts any nested .zip archives inside extracted folders up to max_depth."""
+    for _ in range(max_depth):
+        nested_zips = []
+        for dirpath, _, filenames in os.walk(root_dir):
+            for fname in filenames:
+                if fname.lower().endswith(".zip"):
+                    nested_zips.append(Path(dirpath) / fname)
+
+        if not nested_zips:
+            break
+
+        for zpath in nested_zips:
+            target_subdir = zpath.parent / f"_unzipped_{zpath.stem}"
+            target_subdir.mkdir(parents=True, exist_ok=True)
+            try:
+                with zipfile.ZipFile(zpath, "r") as zf:
+                    zf.extractall(target_subdir)
+            finally:
+                zpath.unlink(missing_ok=True)
+
 
 def bg_ingest_file_or_folder(
     task_id: str,
@@ -153,7 +185,8 @@ def bg_ingest_file_or_folder(
     dataset_key: str,
     file_path: Optional[str] = None,
     folder_path: Optional[str] = None,
-    cleanup_temp: bool = False,
+    cleanup_file: bool = False,
+    cleanup_folder: bool = False,
 ):
     db = None
     norm_file = normalize_path(file_path) if file_path else None
@@ -180,22 +213,41 @@ def bg_ingest_file_or_folder(
             update_progress(task_id, 90, "Finalizing table structure...")
 
         elif config["type"] in ["csv_folder", "datewise_csv"] and norm_folder:
-            pattern = (
-                os.path.join(norm_folder, "*.csv")
-                if config["type"] == "csv_folder"
-                else os.path.join(norm_folder, "**", "*.csv")
-            )
-            all_files = glob.glob(
-                pattern, recursive=(config["type"] == "datewise_csv")
-            )
-
-            total_files = len(all_files)
-            if total_files == 0:
+            base_dir = Path(norm_folder)
+            if not base_dir.exists():
                 update_progress(
                     task_id,
                     100,
                     "",
-                    error=f"No CSV files found in folder path: <code>{norm_folder}</code>",
+                    error=f"Folder path does not exist: <code>{norm_folder}</code>",
+                )
+                return
+
+            if cleanup_folder:
+                _extract_nested_zips(base_dir)
+
+            all_files = []
+            seen_names = []
+
+            for root, _, files in os.walk(base_dir):
+                for fname in sorted(files):
+                    full_path = Path(root) / fname
+                    seen_names.append(fname)
+                    if fname.lower().endswith(".csv"):
+                        all_files.append(normalize_path(full_path))
+
+            total_files = len(all_files)
+            if total_files == 0:
+                sample_preview = ", ".join(
+                    seen_names[:10]) if seen_names else "empty folder"
+                update_progress(
+                    task_id,
+                    100,
+                    "",
+                    error=(
+                        f"No CSV files found in folder path: <code>{norm_folder}</code>. "
+                        f"Files found: <code>{sample_preview}</code>"
+                    ),
                 )
                 return
 
@@ -248,13 +300,20 @@ def bg_ingest_file_or_folder(
     finally:
         if db:
             db.close()
-        if cleanup_temp and norm_file:
+        if cleanup_file and norm_file:
             temp_obj = Path(norm_file)
             if temp_obj.exists():
                 try:
                     temp_obj.unlink()
                 except Exception as e:
                     print(f"Warning cleaning up temp file {temp_obj}: {e}")
+        if cleanup_folder and norm_folder:
+            temp_dir = Path(norm_folder)
+            if temp_dir.exists():
+                try:
+                    shutil.rmtree(temp_dir, ignore_errors=True)
+                except Exception as e:
+                    print(f"Warning cleaning up temp folder {temp_dir}: {e}")
 
 
 def bg_build_reconciliation_output(task_id: str, username: str):
@@ -657,24 +716,15 @@ async def handle_ingestion(
     file_path = form.get("file_path")
     folder_path = form.get("folder_path")
     file = form.get("file")
+    archive_file = form.get("archive_file")
 
     task_id = str(uuid.uuid4())
     username = user["username"]
 
     if config["type"] == "parquet":
-        if file_path and str(file_path).strip():
-            clean_path = normalize_path(file_path)
-            bg_tasks.add_task(
-                bg_ingest_file_or_folder,
-                task_id,
-                username,
-                dataset_key,
-                file_path=clean_path,
-                cleanup_temp=False,
-            )
-
-        elif file and getattr(file, "filename", None):
-            temp_path = PARQUET_DIR / f"temp_{username}_{file.filename}"
+        if file and getattr(file, "filename", None):
+            safe_name = Path(file.filename).name
+            temp_path = PARQUET_DIR / f"temp_{username}_{task_id}_{safe_name}"
             with open(temp_path, "wb") as f:
                 f.write(await file.read())
             bg_tasks.add_task(
@@ -683,23 +733,61 @@ async def handle_ingestion(
                 username,
                 dataset_key,
                 file_path=str(temp_path),
-                cleanup_temp=True,
+                cleanup_file=True,
+                cleanup_folder=False,
+            )
+        elif file_path and str(file_path).strip():
+            clean_path = normalize_path(file_path)
+            bg_tasks.add_task(
+                bg_ingest_file_or_folder,
+                task_id,
+                username,
+                dataset_key,
+                file_path=clean_path,
+                cleanup_file=False,
+                cleanup_folder=False,
             )
         else:
-            return '<p class="text-amber-300 fs-8 vc-mono">No file or path provided.</p>'
+            return '<p class="text-amber-300 fs-8 vc-mono">Please choose a .parquet file or enter a host path.</p>'
 
     else:
-        if not folder_path or not str(folder_path).strip():
-            return '<p class="text-amber-300 fs-8 vc-mono">Folder path is missing.</p>'
+        if archive_file and getattr(archive_file, "filename", None):
+            zip_temp_path = UPLOAD_TMP_DIR / f"upload_{username}_{task_id}.zip"
+            extract_dir = UPLOAD_TMP_DIR / f"extract_{username}_{task_id}"
+            extract_dir.mkdir(parents=True, exist_ok=True)
 
-        clean_folder = normalize_path(folder_path)
-        bg_tasks.add_task(
-            bg_ingest_file_or_folder,
-            task_id,
-            username,
-            dataset_key,
-            folder_path=clean_folder,
-        )
+            with open(zip_temp_path, "wb") as f:
+                f.write(await archive_file.read())
+
+            try:
+                with zipfile.ZipFile(zip_temp_path, "r") as zf:
+                    zf.extractall(extract_dir)
+            finally:
+                if zip_temp_path.exists():
+                    zip_temp_path.unlink(missing_ok=True)
+
+            bg_tasks.add_task(
+                bg_ingest_file_or_folder,
+                task_id,
+                username,
+                dataset_key,
+                folder_path=str(extract_dir),
+                cleanup_file=False,
+                cleanup_folder=True,
+            )
+        elif folder_path and str(folder_path).strip():
+            clean_folder = normalize_path(folder_path)
+            bg_tasks.add_task(
+                bg_ingest_file_or_folder,
+                task_id,
+                username,
+                dataset_key,
+                folder_path=clean_folder,
+                cleanup_file=False,
+                cleanup_folder=False,
+            )
+        else:
+            return '<p class="text-amber-300 fs-8 vc-mono">Please choose a .zip folder archive or enter a host folder path.</p>'
 
     update_progress(task_id, 0, f"Starting ingestion into {username}'s DB...")
     return f'<div hx-get="/progress/{task_id}" hx-trigger="load" hx-swap="outerHTML"></div>'
@@ -707,11 +795,17 @@ async def handle_ingestion(
 
 @app.post("/run-audit", response_class=HTMLResponse)
 async def run_audit(request: Request, bg_tasks: BackgroundTasks):
-    form = await request.form() if request.headers.get("content-type", "").startswith("application/x-www-form-urlencoded") or request.headers.get("content-type", "").startswith("multipart/form-data") else {}
+    content_type = request.headers.get("content-type", "")
+    form = (
+        await request.form()
+        if content_type.startswith("application/x-www-form-urlencoded")
+        or content_type.startswith("multipart/form-data")
+        else {}
+    )
     form_user = form.get("username") if hasattr(form, "get") else None
     user = get_current_user(request, form_username=form_user)
     if not user:
-        return '<p class="text-red-400 fs-8">Session expired. Please log in.</p>'
+        return '<p class="text-red-400 fs-8">Session expired. Please refresh and log in.</p>'
 
     task_id = str(uuid.uuid4())
     username = user["username"]
@@ -738,27 +832,27 @@ async def download_csv(request: Request, table_key: str, username: Optional[str]
         "dp": "final_dp.csv",
         "sat_eligible_stuck": "sat_eligible_stuck.csv",
     }
-
-    if table_key not in valid_tables:
+    filename = valid_tables.get(table_key)
+    if not filename:
         return HTMLResponse(
-            '<p class="text-red-400 fs-8">Invalid export requested.</p>'
+            '<p class="text-red-400 fs-8">Invalid export key.</p>',
+            status_code=400,
         )
 
-    file_name = valid_tables[table_key]
-    file_path = CSV_DIR / user["username"] / file_name
-
+    file_path = CSV_DIR / user["username"] / filename
     if not file_path.exists():
         return HTMLResponse(
-            f'<p class="text-red-400 fs-8">File <code>{file_name}</code> not found. Run the audit step first.</p>'
+            f'<p class="text-red-400 fs-8">File <code>{filename}</code> not found. Run the audit pipeline first.</p>',
+            status_code=404,
         )
 
     return FileResponse(
         path=str(file_path),
-        filename=file_name,
+        filename=filename,
         media_type="text/csv",
     )
 
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("api.main:app", host="127.0.0.4", port=8001, reload=False)
+    uvicorn.run("api.main:app", host="127.0.0.4", port=6969, reload=False)
